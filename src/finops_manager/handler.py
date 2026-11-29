@@ -1,9 +1,10 @@
 """PFM FinOps Manager AWS Lambda handler.
 
-Manages ECS Fargate Spot services (pfm-ecs-pilot), RDS PostgreSQL 16
-(pfm-core-ledger-prod), and AI Worker Lambda (pfm-ai-worker-python-prod) for
-nightly park (20:30 BRT) and morning unpark (06:00 BRT), and provides
-real-time FinOps audit reports with zero-EKS / zero-NAT-Gateway guardrails.
+Manages ECS Fargate Spot services (pfm-ecs-pilot-dev / pfm-ecs-pilot-prod),
+RDS PostgreSQL 16 (pfm-core-ledger-dev / pfm-core-ledger-prod), and AI Worker
+Lambda (pfm-ai-worker-python-dev / pfm-ai-worker-python-prod) for nightly park
+(20:30 BRT) and morning unpark (06:00 BRT), and provides real-time FinOps audit
+reports with Zero-NAT-Gateway and Zero-CloudWatch guardrails (100% ECS Fargate).
 """
 
 from __future__ import annotations
@@ -25,15 +26,21 @@ ZERO_CLOUDWATCH_LOG_PREFIXES: tuple[str, ...] = (
     "/ecs/pfm",
     "/aws/lambda/pfm",
     "/aws/pfm",
-    "/aws/eks/pfm",
 )
 
 
-def _get_config() -> tuple[str, str, str, str]:
+def _get_config(environment_override: str | None = None) -> tuple[str, str, str, str]:
     region = os.environ.get("AWS_REGION", "us-east-2")
-    ecs_cluster = os.environ.get("ECS_CLUSTER_NAME", "pfm-ecs-pilot")
-    rds_identifier = os.environ.get("RDS_INSTANCE_ID", "pfm-core-ledger-prod")
-    ai_worker_lambda = os.environ.get("AI_WORKER_FUNCTION_NAME", "pfm-ai-worker-python-prod")
+    if environment_override in {"dev", "prod"}:
+        ecs_cluster = os.environ.get("ECS_CLUSTER_NAME", f"pfm-ecs-pilot-{environment_override}")
+        rds_identifier = os.environ.get("RDS_INSTANCE_ID", f"pfm-core-ledger-{environment_override}")
+        ai_worker_lambda = os.environ.get(
+            "AI_WORKER_FUNCTION_NAME", f"pfm-ai-worker-python-{environment_override}"
+        )
+    else:
+        ecs_cluster = os.environ.get("ECS_CLUSTER_NAME", "pfm-ecs-pilot")
+        rds_identifier = os.environ.get("RDS_INSTANCE_ID", "pfm-core-ledger-prod")
+        ai_worker_lambda = os.environ.get("AI_WORKER_FUNCTION_NAME", "pfm-ai-worker-python-prod")
     return region, ecs_cluster, rds_identifier, ai_worker_lambda
 
 
@@ -43,17 +50,15 @@ def _get_clients(
     rds_client: Any = None,
     lambda_client: Any = None,
     ec2_client: Any = None,
-    eks_client: Any = None,
     logs_client: Any = None,
-) -> tuple[Any, Any, Any, Any, Any, Any]:
+) -> tuple[Any, Any, Any, Any, Any]:
     if (
         ecs_client is not None
         and rds_client is not None
         and lambda_client is not None
         and ec2_client is not None
-        and eks_client is not None
     ):
-        return ecs_client, rds_client, lambda_client, ec2_client, eks_client, logs_client
+        return ecs_client, rds_client, lambda_client, ec2_client, logs_client
 
     import boto3
 
@@ -61,9 +66,8 @@ def _get_clients(
     rds = rds_client or boto3.client("rds", region_name=region)
     lmb = lambda_client or boto3.client("lambda", region_name=region)
     ec2 = ec2_client or boto3.client("ec2", region_name=region)
-    eks = eks_client or getattr(boto3, "client")("eks", region_name=region)
     logs = logs_client or getattr(boto3, "client")("logs", region_name=region)
-    return ecs, rds, lmb, ec2, eks, logs
+    return ecs, rds, lmb, ec2, logs
 
 
 def _describe_ecs_services(ecs: Any, ecs_cluster: str) -> list[dict[str, Any]]:
@@ -107,19 +111,10 @@ def _describe_ai_worker_lambda(lmb: Any, function_name: str) -> dict[str, Any]:
         }
 
 
-def _check_cost_guardrails(ec2: Any, eks: Any, logs: Any = None) -> dict[str, Any]:
+def _check_cost_guardrails(ec2: Any, logs: Any = None) -> dict[str, Any]:
     alerts: list[str] = []
-    eks_clusters: list[str] = []
     active_nat_gateways: list[str] = []
     residual_log_groups: list[str] = []
-
-    if eks is not None:
-        try:
-            eks_clusters = eks.list_clusters().get("clusters", [])
-            if eks_clusters:
-                alerts.append(f"CRITICAL_COST_ALERT: Active EKS clusters detected: {eks_clusters}")
-        except Exception:  # pylint: disable=broad-except
-            eks_clusters = []
 
     if ec2 is not None:
         try:
@@ -156,7 +151,7 @@ def _check_cost_guardrails(ec2: Any, eks: Any, logs: Any = None) -> dict[str, An
             )
 
     return {
-        "eks_clusters_detected": eks_clusters,
+        "compute_orchestrator": "ECS_FARGATE_SPOT",
         "active_nat_gateways_detected": active_nat_gateways,
         "residual_cloudwatch_log_groups": residual_log_groups,
         "zero_cloudwatch_policy": os.environ.get("CLOUDWATCH_LOGS_ENABLED", "false").lower() == "false",
@@ -170,7 +165,6 @@ def _describe_state(
     rds: Any,
     lmb: Any,
     ec2: Any,
-    eks: Any,
     ecs_cluster: str,
     rds_id: str,
     ai_worker_lambda: str,
@@ -207,7 +201,7 @@ def _describe_state(
         }
 
     state["ai_worker_lambda"] = _describe_ai_worker_lambda(lmb, ai_worker_lambda)
-    state["cost_guardrails"] = _check_cost_guardrails(ec2, eks, logs=logs)
+    state["cost_guardrails"] = _check_cost_guardrails(ec2, logs=logs)
     return state
 
 
@@ -268,13 +262,12 @@ def _park_resources(
     rds: Any,
     lmb: Any,
     ec2: Any,
-    eks: Any,
     ecs_cluster: str,
     rds_id: str,
     ai_worker_lambda: str,
     freeze_lambda: bool = False,
 ) -> dict[str, Any]:
-    state = _describe_state(ecs, rds, lmb, ec2, eks, ecs_cluster, rds_id, ai_worker_lambda)
+    state = _describe_state(ecs, rds, lmb, ec2, ecs_cluster, rds_id, ai_worker_lambda)
     results: dict[str, Any] = {
         "action": "stop",
         "ecs_results": {},
@@ -282,7 +275,7 @@ def _park_resources(
         "lambda_result": "idle_zero_cost_no_freeze",
     }
 
-    # 1. Scale all ECS Fargate Spot services in pfm-ecs-pilot to desiredCount=0
+    # 1. Scale all ECS Fargate Spot services to desiredCount=0
     for svc in state.get("ecs", {}).get("services", []):
         s_name = svc.get("service_name")
         if not s_name:
@@ -329,12 +322,11 @@ def _unpark_resources(
     rds: Any,
     lmb: Any,
     ec2: Any,
-    eks: Any,
     ecs_cluster: str,
     rds_id: str,
     ai_worker_lambda: str,
 ) -> dict[str, Any]:
-    state = _describe_state(ecs, rds, lmb, ec2, eks, ecs_cluster, rds_id, ai_worker_lambda)
+    state = _describe_state(ecs, rds, lmb, ec2, ecs_cluster, rds_id, ai_worker_lambda)
     results: dict[str, Any] = {
         "action": "start",
         "rds_result": "noop",
@@ -355,7 +347,7 @@ def _unpark_resources(
     else:
         results["rds_result"] = f"skipped_status_{rds_status}"
 
-    # 2. Scale all ECS Fargate Spot services in pfm-ecs-pilot to desiredCount=1
+    # 2. Scale all ECS Fargate Spot services to desiredCount=1
     for svc in state.get("ecs", {}).get("services", []):
         s_name = svc.get("service_name")
         if not s_name:
@@ -388,7 +380,6 @@ def lambda_handler(
     rds_client: Any = None,
     lambda_client: Any = None,
     ec2_client: Any = None,
-    eks_client: Any = None,
     logs_client: Any = None,
 ) -> dict[str, Any]:
     """Entry point for FinOps Manager Lambda supporting stop, start, status, and audit actions."""
@@ -398,15 +389,15 @@ def lambda_handler(
 
     action = str(payload.get("action", "status")).strip().lower()
     freeze_lambda = bool(payload.get("freeze_lambda", False))
+    env_override = payload.get("environment")
 
-    region, ecs_cluster, rds_id, ai_worker_lambda = _get_config()
-    ecs, rds, lmb, ec2, eks, logs = _get_clients(
+    region, ecs_cluster, rds_id, ai_worker_lambda = _get_config(env_override)
+    ecs, rds, lmb, ec2, logs = _get_clients(
         region,
         ecs_client=ecs_client,
         rds_client=rds_client,
         lambda_client=lambda_client,
         ec2_client=ec2_client,
-        eks_client=eks_client,
         logs_client=logs_client,
     )
 
@@ -414,12 +405,12 @@ def lambda_handler(
         body: dict[str, Any] = {
             "action": "status",
             **_describe_state(
-                ecs, rds, lmb, ec2, eks, ecs_cluster, rds_id, ai_worker_lambda, logs=logs
+                ecs, rds, lmb, ec2, ecs_cluster, rds_id, ai_worker_lambda, logs=logs
             ),
         }
     elif action == "audit":
         state = _describe_state(
-            ecs, rds, lmb, ec2, eks, ecs_cluster, rds_id, ai_worker_lambda, logs=logs
+            ecs, rds, lmb, ec2, ecs_cluster, rds_id, ai_worker_lambda, logs=logs
         )
         body = _audit_resources(state)
     elif action == "stop":
@@ -428,14 +419,13 @@ def lambda_handler(
             rds,
             lmb,
             ec2,
-            eks,
             ecs_cluster,
             rds_id,
             ai_worker_lambda,
             freeze_lambda=freeze_lambda,
         )
     elif action == "start":
-        body = _unpark_resources(ecs, rds, lmb, ec2, eks, ecs_cluster, rds_id, ai_worker_lambda)
+        body = _unpark_resources(ecs, rds, lmb, ec2, ecs_cluster, rds_id, ai_worker_lambda)
     else:
         return {
             "statusCode": 400,

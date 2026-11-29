@@ -46,8 +46,7 @@ data "aws_iam_policy_document" "finops_manager_least_privilege" {
     resources = [
       "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/ecs/pfm*",
       "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/lambda/pfm*",
-      "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/pfm*",
-      "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/eks/pfm*"
+      "arn:aws:logs:${var.aws_region}:${data.aws_caller_identity.current.account_id}:log-group:/aws/pfm*"
     ]
   }
 
@@ -110,11 +109,9 @@ data "aws_iam_policy_document" "finops_manager_least_privilege" {
     sid    = "ZeroCostGuardrailScopedToProjectTag"
     effect = "Allow"
     actions = [
-      "eks:DescribeCluster",
       "ec2:DescribeNatGateways"
     ]
     resources = [
-      "arn:aws:eks:${var.aws_region}:${data.aws_caller_identity.current.account_id}:cluster/pfm-*",
       "arn:aws:ec2:${var.aws_region}:${data.aws_caller_identity.current.account_id}:natgateway/*"
     ]
     condition {

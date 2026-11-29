@@ -13,14 +13,12 @@ def _mock_clients(
     ecs_services: list[dict] | None = None,
     lambda_state: str = "Active",
     reserved_concurrency: int | None = None,
-    eks_clusters: list[str] | None = None,
     nat_gateways: list[dict] | None = None,
 ):
     ecs = MagicMock()
     rds = MagicMock()
     lmb = MagicMock()
     ec2 = MagicMock()
-    eks = MagicMock()
 
     if ecs_services is None:
         ecs_services = [
@@ -54,21 +52,19 @@ def _mock_clients(
         fn_resp["Concurrency"] = {"ReservedConcurrentExecutions": reserved_concurrency}
     lmb.get_function.return_value = fn_resp
 
-    eks.list_clusters.return_value = {"clusters": eks_clusters or []}
     ec2.describe_nat_gateways.return_value = {"NatGateways": nat_gateways or []}
 
-    return ecs, rds, lmb, ec2, eks
+    return ecs, rds, lmb, ec2
 
 
 def test_status_returns_ecs_rds_and_ai_worker_lambda_state():
-    ecs, rds, lmb, ec2, eks = _mock_clients(rds_status="available")
+    ecs, rds, lmb, ec2 = _mock_clients(rds_status="available")
     resp = lambda_handler(
         {"action": "status"},
         ecs_client=ecs,
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -83,14 +79,13 @@ def test_status_returns_ecs_rds_and_ai_worker_lambda_state():
 
 
 def test_audit_returns_consolidated_report_and_cost_guardrails():
-    ecs, rds, lmb, ec2, eks = _mock_clients(rds_status="available")
+    ecs, rds, lmb, ec2 = _mock_clients(rds_status="available")
     resp = lambda_handler(
         {"action": "audit"},
         ecs_client=ecs,
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -103,10 +98,9 @@ def test_audit_returns_consolidated_report_and_cost_guardrails():
     assert any("pfm-ai-worker-python-prod" in r for r in body["active_resources"])
 
 
-def test_audit_raises_alerts_when_eks_or_nat_gateway_detected():
-    ecs, rds, lmb, ec2, eks = _mock_clients(
+def test_audit_raises_alerts_when_nat_gateway_detected():
+    ecs, rds, lmb, ec2 = _mock_clients(
         rds_status="stopped",
-        eks_clusters=["rogue-eks"],
         nat_gateways=[{"NatGatewayId": "nat-0123456789abcdef0"}],
     )
     resp = lambda_handler(
@@ -115,21 +109,18 @@ def test_audit_raises_alerts_when_eks_or_nat_gateway_detected():
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
-    assert len(body["alerts"]) == 2
-    assert any("EKS" in a for a in body["alerts"])
+    assert len(body["alerts"]) == 1
     assert any("NAT Gateways" in a for a in body["alerts"])
 
 
 def test_audit_detects_residual_cloudwatch_log_groups_and_enforces_min_retention():
-    ecs, rds, lmb, ec2, eks = _mock_clients(rds_status="available")
+    ecs, rds, lmb, ec2 = _mock_clients(rds_status="available")
     logs = MagicMock()
     logs.describe_log_groups.side_effect = [
         {"logGroups": [{"logGroupName": "/ecs/pfm-core-ledger-java-prod"}]},
-        {"logGroups": []},
         {"logGroups": []},
         {"logGroups": []},
     ]
@@ -139,7 +130,6 @@ def test_audit_detects_residual_cloudwatch_log_groups_and_enforces_min_retention
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
         logs_client=logs,
     )
     assert resp["statusCode"] == 200
@@ -152,14 +142,13 @@ def test_audit_detects_residual_cloudwatch_log_groups_and_enforces_min_retention
 
 
 def test_stop_parks_ecs_and_rds_without_freezing_lambda_by_default():
-    ecs, rds, lmb, ec2, eks = _mock_clients(rds_status="available")
+    ecs, rds, lmb, ec2 = _mock_clients(rds_status="available")
     resp = lambda_handler(
         {"action": "stop"},
         ecs_client=ecs,
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -178,14 +167,13 @@ def test_stop_parks_ecs_and_rds_without_freezing_lambda_by_default():
 
 
 def test_stop_freezes_lambda_concurrency_when_requested():
-    ecs, rds, lmb, ec2, eks = _mock_clients(rds_status="available")
+    ecs, rds, lmb, ec2 = _mock_clients(rds_status="available")
     resp = lambda_handler(
         {"action": "stop", "freeze_lambda": True},
         ecs_client=ecs,
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -197,7 +185,7 @@ def test_stop_freezes_lambda_concurrency_when_requested():
 
 
 def test_stop_is_idempotent_when_already_parked():
-    ecs, rds, lmb, ec2, eks = _mock_clients(
+    ecs, rds, lmb, ec2 = _mock_clients(
         rds_status="stopped",
         ecs_services=[
             {"serviceName": "pfm-core-ledger-java", "status": "ACTIVE", "desiredCount": 0, "runningCount": 0}
@@ -209,7 +197,6 @@ def test_stop_is_idempotent_when_already_parked():
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -220,7 +207,7 @@ def test_stop_is_idempotent_when_already_parked():
 
 
 def test_start_unparks_rds_ecs_and_unfreezes_lambda():
-    ecs, rds, lmb, ec2, eks = _mock_clients(
+    ecs, rds, lmb, ec2 = _mock_clients(
         rds_status="stopped",
         reserved_concurrency=0,
         ecs_services=[
@@ -234,7 +221,6 @@ def test_start_unparks_rds_ecs_and_unfreezes_lambda():
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 200
     body = json.loads(resp["body"])
@@ -253,13 +239,12 @@ def test_start_unparks_rds_ecs_and_unfreezes_lambda():
 
 
 def test_unsupported_action_returns_400():
-    ecs, rds, lmb, ec2, eks = _mock_clients()
+    ecs, rds, lmb, ec2 = _mock_clients()
     resp = lambda_handler(
         {"action": "destroy"},
         ecs_client=ecs,
         rds_client=rds,
         lambda_client=lmb,
         ec2_client=ec2,
-        eks_client=eks,
     )
     assert resp["statusCode"] == 400
